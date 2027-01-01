@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Test and build
+        run: |
+          bash -n install.sh
+          bash tests/install.sh
+          blood check
+          blood lint
+          blood test
+          blood build -o pipepeek
+
+      - name: Package
+        run: |
+          mkdir -p stage/pipepeek-linux-x86_64/shell dist
+          cp pipepeek stage/pipepeek-linux-x86_64/
+          cp shell/pipepeek.* stage/pipepeek-linux-x86_64/shell/
+          tar -C stage -czf dist/pipepeek-linux-x86_64.tar.gz pipepeek-linux-x86_64
+          cp pipepeek dist/pipepeek-linux-x86_64
+          (cd dist && sha256sum pipepeek-linux-x86_64.tar.gz pipepeek-linux-x86_64 > SHA256SUMS)
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(awk -F'"' '/version:/ {print $2; exit}' package.blood)
+          tag="v${version}-r${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" \
+            dist/pipepeek-linux-x86_64.tar.gz \
+            dist/pipepeek-linux-x86_64 \
+            dist/SHA256SUMS \
+            --title "Pipepeek $tag" \
+            --generate-notes \
+            --target "$GITHUB_SHA"

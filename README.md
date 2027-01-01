@@ -11,6 +11,14 @@ Pipepeek is written in [Blood](https://github.com/anomalyco/blood) and inspired 
 
 ![Pipepeek demo: filter a log, complete a command, preview a pipe, and print the full pipeline](docs/demo.gif)
 
+## Install
+
+Linux x86-64 only. Installs to `~/.local/bin` and enables shell integration for your `$SHELL`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SAMoosavi/pipepeek/main/install.sh | bash
+```
+
 ## Usage
 
 Suppose `app.log` contains these lines:
