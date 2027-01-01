@@ -1,0 +1,139 @@
+namespace pipepeek
+
+priv const HELP: str = """
+pipepeek [options] [FILE]
+  seq 100 | pipepeek -c 'grep 2 | wc -l'
+  -c, --pipeline CMD       Prefill the editor
+  -e, --exec ARG           Repeat for each runner argument (default login shell -c)
+  -o, --output-script FILE Save a new file, or - for stdout
+      --buf MiB            Limit each buffer (default 40)
+      --source-pipeline CMD   Include the upstream command when printing on exit
+      --noinput            Start empty
+      --live[=MS]          Run edits after a delay (default 300 ms)
+      --unsafe-full-throttle   Run edits immediately
+      --no-colors          Use terminal defaults
+      --debug              Create pipepeek.debug
+  -V, --version            Show version
+  -h, --help               Show help
+Enter run    Ctrl-O/C/D print and quit    Ctrl-X save, print and quit
+Type | to preview the pipeline to its left
+Tab complete or select next    Shift-Tab select previous    Enter insert    Esc cancel
+Up/Down, PgUp/PgDn scroll    Ctrl/Alt-Left/Right pan    Ctrl-Home reset
+Ctrl-S freeze input    Ctrl-Q resume and rerun    Ctrl-P/N history
+Ctrl-A/E start/end    Ctrl-B/F move    Ctrl-U/K/W cut    Ctrl-Y paste
+Commands run with your permissions. Live mode can execute unfinished commands.
+"""
+
+priv struct Options {
+    priv runner: Vec<str>
+    priv initial: str
+    priv upstream: Option<str>
+    priv file: str
+    priv output: str
+    priv limit: u64
+    priv delay: u64
+    priv empty: bool
+    priv color: bool
+    priv debug: bool
+    priv info: str
+}
+
+priv fn parse(args: Vec<str>) -> Options needs { std.sys.Env, std.sys.Fs } fails { NotFound } {
+    let opt = Options {
+        runner: [], initial: "", upstream: .None, file: "", output: "", limit: 41943040,
+        delay: std.u64.MAX, empty: false, color: std.sys.Env.var("NO_COLOR").is_none(),
+        debug: false, info: ""
+    }
+    let pos = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if pos || !arg.starts_with("-") || arg == "-" {
+            if !opt.file.is_empty() || arg.is_empty() { fail NotFound {} }
+            opt.file = arg.clone()
+            continue
+        }
+        let eq = arg.find("=") ?? arg.len()
+        let key = arg[0..eq]
+        match key {
+            "-c" | "--pipeline" | "-e" | "--exec" | "-o" | "--output-script" | "--buf" | "--source-pipeline" => {
+                let value = if eq < arg.len() { arg[eq+1..arg.len()].clone() } else {
+                    if i >= args.len() { fail NotFound {} }
+                    i += 1
+                    args[i-1].clone()
+                }
+                match key {
+                    "-c" | "--pipeline" => opt.initial = value,
+                    "--source-pipeline" => opt.upstream = .Some(value),
+                    "-e" | "--exec" => opt.runner.push(move value),
+                    "--buf" => {
+                        let mb = std.num.parse_u64(value) ?? 0
+                        if mb == 0 || mb > 8796093022207 { fail NotFound {} }
+                        opt.limit = mb * 1048576
+                    },
+                    _ => opt.output = value,
+                }
+            },
+            "--live" | "--unsafe-full-throttle" => {
+                opt.delay = if eq < arg.len() {
+                    std.num.parse_u64(arg[eq+1..arg.len()]) ?? std.u64.MAX
+                } else if key == "--live" { 300 } else { 0 }
+                if opt.delay > 4294967295 { fail NotFound {} }
+            },
+            _ => match arg {
+                "--" => pos = true,
+                "--noinput" => opt.empty = true,
+                "--no-colors" => opt.color = false,
+                "--debug" => opt.debug = true,
+                "--help" | "-h" => opt.info = "$HELP\n",
+                "--version" | "-V" => opt.info = "pipepeek 0.1.0 (Blood)\n",
+                _ => fail NotFound {},
+            },
+        }
+    }
+    if opt.empty && !opt.file.is_empty() { fail NotFound {} }
+    if opt.runner.is_empty() {
+        let active = std.os.env("PIPEPEEK_HOST_SHELL") ?? ""
+        let sh = if active.is_empty() { std.os.env("SHELL") ?? "" } else { active.clone() }
+        let default_shell = if !sh.is_empty() { sh.clone() }
+            else if std.sys.Fs.exists("/bin/bash") ?? false { "/bin/bash" }
+            else { "/bin/sh" }
+        opt.runner = if shell_name(default_shell) == "nu" {
+            [default_shell, "--stdin", "-c"]
+        } else { [default_shell, "-c"] }
+    }
+    opt
+}
+
+priv fn create(path: str, mode: u32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.Libc.open(path, std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.O_WRONLY, mode)?
+}
+
+priv fn save(opt: Options, cmd: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let script = "#!/bin/sh\nexec"
+    for word in opt.runner {
+        let escaped = word.replace("'", "'\\''")
+        script.push(" '$escaped'")
+    }
+    let escaped = cmd.replace("'", "'\\''")
+    script.push(" '$escaped'\n")
+    for i in 1..=1000 {
+        let path = if opt.output.is_empty() { "pipepeek${i}.sh" } else { opt.output.clone() }
+        let raw = create(path, 448) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EEXIST && opt.output.is_empty() { continue }
+                fail std.os.Errno { code }
+            },
+        }
+        let fd = std.os.from_raw(raw)
+        let result = try {
+            std.os.write_all(fd, script)?
+            std.os.sync(fd)?
+        }
+        std.os.close(move fd)?
+        if result is .Err(e) { fail e }
+        return path
+    }
+    fail std.os.Errno { code: std.os.EEXIST }
+}

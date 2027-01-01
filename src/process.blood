@@ -1,0 +1,112 @@
+namespace pipepeek
+
+priv struct Job {
+    priv pid: i32
+    priv input: i32
+    priv output: i32
+    priv sent: u64
+    priv status: i32
+}
+
+priv fn idle() -> Job {
+    Job { pid: 0, input: -1, output: -1, sent: 0, status: -1 }
+}
+
+priv fn close_fd(fd: i32) needs { std.os.Libc } {
+    if fd >= 0 { std.os.close(std.os.from_raw(fd)) ?? () }
+}
+
+priv fn launch(argv: Vec<str>, env: Vec<str>) -> Job needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    let a = std.sys.PipePair { read: -1, write: -1 }
+    let b = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe2(mut a, std.os.O_CLOEXEC)?
+    defer close_fd(a.read)
+    errdefer close_fd(a.write)
+    let _ = std.sys.ProcSys.pipe2(mut b, std.os.O_CLOEXEC)?
+    defer close_fd(b.write)
+    errdefer close_fd(b.read)
+    let _ = std.os.Libc.fcntl(a.write, std.os.F_SETFL, std.os.O_NONBLOCK)?
+    let _ = std.os.Libc.fcntl(b.read, std.os.F_SETFL, std.os.O_NONBLOCK)?
+    let acts = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    if std.sys.ProcSys.actions_init(mut acts) != 0 { fail std.os.Errno { code: 12 } }
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut acts) }
+    if std.sys.ProcSys.attrs_init(mut attrs) != 0 { fail std.os.Errno { code: 12 } }
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    // Give the child a fresh process group, unblocked signals and default SIGPIPE.
+    let mask = std.sys.SigSet { words: [0; 16] }
+    let defaults = std.sys.SigSet { words: [0; 16] }
+    defaults.words[0] = 1 << (std.sys.SIGPIPE-1).to_u64()
+    let flags = std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK
+    if std.sys.ProcSys.actions_dup(mut acts, a.read, 0) != 0 ||
+       std.sys.ProcSys.actions_dup(mut acts, b.write, 1) != 0 ||
+       std.sys.ProcSys.actions_dup(mut acts, b.write, 2) != 0 ||
+       std.sys.ProcSys.attrs_pgroup(mut attrs, 0) != 0 ||
+       std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask) != 0 ||
+       std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults) != 0 ||
+       std.sys.ProcSys.attrs_flags(mut attrs, flags) != 0 {
+        fail std.os.Errno { code: 22 }
+    }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let rc = std.sys.ProcSys.spawn_attrs(mut pid, argv[0], .Some(acts), .Some(attrs), argv, env)?
+    if rc != 0 { fail std.os.Errno { code: rc } }
+    Job { pid: pid.value, input: a.write, output: b.read, sent: 0, status: -1 }
+}
+
+priv struct Buffer {
+    priv data: std.bytes.Bytes
+    priv done: bool
+    priv full: bool
+}
+
+priv fn buffer() -> Buffer {
+    Buffer { data: std.bytes.Bytes.new(), done: false, full: false }
+}
+
+priv fn capture(mut buf: Buffer, fd: i32, mut scratch: [u8], limit: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let n = std.os.Libc.read(fd, mut scratch) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EINTR || code == std.os.EAGAIN { return }
+            fail std.os.Errno { code }
+        },
+    }
+    let take = std.num.min(limit-buf.data.len(), n.to_u64())
+    buf.data.push_bytes(scratch[0..take])
+    buf.full = take < n.to_u64()
+    buf.done = n == 0 || buf.full
+}
+
+priv fn feed(mut job: Job, buf: Buffer, frozen: bool) needs { std.os.Libc } fails { std.os.Errno } {
+    if job.input < 0 { return }
+    if job.sent < buf.data.len() {
+        let n = std.os.Libc.write(job.input, buf.data.view_of()[job.sent..buf.data.len()]) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR || code == std.os.EAGAIN { return }
+                if code != std.os.EPIPE { fail std.os.Errno { code } }
+                close_fd(job.input)
+                job.input = -1
+                return
+            },
+        }
+        job.sent += n.to_u64()
+    }
+    if job.sent == buf.data.len() && (buf.done || frozen) {
+        close_fd(job.input)
+        job.input = -1
+    }
+}
+
+priv fn reap(mut job: Job, stop: bool) needs { std.sys.ProcSys, std.os.Libc } {
+    if job.pid <= 0 { return }
+    if stop { let _ = std.sys.ProcSys.kill(-job.pid, 9) }
+    let status = std.sys.SpawnStatus { value: 0 }
+    let pid = std.sys.ProcSys.wait(job.pid, mut status, if stop { 0 } else { 1 }) ?? -1
+    if pid != 0 {
+        job.status = if pid < 0 || (status.value & 127) != 0 { -1 } else { status.value >> 8 }
+        close_fd(job.input)
+        close_fd(job.output)
+        job.pid = 0
+        job.input = -1
+        job.output = -1
+    }
+}

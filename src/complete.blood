@@ -1,0 +1,219 @@
+namespace pipepeek
+
+priv const FISH_COMPLETE: str = r#"complete -C "$argv[1]" 2>/dev/null"#
+priv const BASH_COMPLETE: str = r#"
+if [[ $2 = command && $1 != */* ]]; then
+    compgen -c -- "$1"
+else
+    while IFS= read -r path; do
+        if [[ -d $path ]]; then path+=/; fi
+        printf '%s\n' "$path"
+    done < <(compgen -f -- "$1")
+fi
+"#
+priv const SH_COMPLETE: str = r#"
+case "$2:$1" in
+    command:*/*|file:*)
+        case "$1" in
+            /*|./*|../*) prefix=$1; extra= ;;
+            *) prefix=./$1; extra=./ ;;
+        esac
+        for path in "$prefix"*; do
+            [ -e "$path" ] || [ -L "$path" ] || continue
+            if [ -d "$path" ]; then path=$path/; fi
+            printf '%s\n' "${path#"$extra"}"
+        done
+        ;;
+    command:*)
+        set -f
+        IFS=:
+        for dir in $PATH; do
+            dir=${dir:-.}
+            set +f
+            for path in "$dir"/"$1"*; do
+                [ -f "$path" ] && [ -x "$path" ] && printf '%s\n' "${path##*/}"
+            done
+            set -f
+        done
+        ;;
+esac
+"#
+priv const NU_COMMANDS: str = r#"
+scope commands | get name | where {|name| ($name | str starts-with $prefix) and not ($name | str contains ' ') } | str join (char nl) | print
+"#
+priv const NU_PATHS: str = r#"
+let parts = ($prefix | split row '/')
+let leaf = ($parts | last)
+let base = if ($parts | length) > 1 { (($parts | drop | str join '/') + '/') } else { '' }
+let dir = if $base == '' { '.' } else { $base }
+let entries = (try { ls -a $dir } catch { [] })
+$entries | each {|entry|
+    let name = ($entry.name | path basename)
+    if ($name | str starts-with $leaf) and (not ($name | str starts-with '.') or ($leaf | str starts-with '.')) {
+        let suffix = if $entry.type == 'dir' { '/' } else { '' }
+        $base + $name + $suffix
+    }
+} | compact | str join (char nl) | print
+"#
+
+@derive(Copy)
+priv struct Word {
+    priv start: u64
+    priv end: u64
+    priv command: bool
+    priv quoted: bool
+}
+
+priv fn boundary(b: u8) -> bool {
+    std.text.is_ascii_space(b) || b == 124 || b == 38 || b == 59 ||
+        b == 60 || b == 62 || b == 40 || b == 41
+}
+
+priv fn completion_word(e: Editor) -> Word {
+    let word = Word { start: 0, end: e.cursor, command: true, quoted: false }
+    let quote: u8 = 0
+    let escaped = false
+    let i: u64 = 0
+    while i < e.cursor {
+        let b = e.text.byte(i)
+        if escaped { escaped = false }
+        else if b == 92 && quote != 39 { escaped = true }
+        else if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == 39 || b == 34 {
+            quote = b
+            word.quoted = true
+        } else if boundary(b) {
+            if b == 124 || b == 38 || b == 59 || b == 40 { word.command = true }
+            else if b == 60 || b == 62 || word.start < i { word.command = false }
+            word.start = i+1
+            word.quoted = false
+        }
+        i += 1
+    }
+    while i < e.text.len() {
+        let b = e.text.byte(i)
+        if escaped { escaped = false }
+        else if b == 92 && quote != 39 { escaped = true }
+        else if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == 39 || b == 34 { word.quoted = true; break }
+        else if boundary(b) { break }
+        i += 1
+    }
+    word.end = i
+    word
+}
+
+priv fn unescape_word(s: str) -> str {
+    let result = ""
+    let escaped = false
+    for c in s.chars() {
+        if c == 92 && !escaped { escaped = true }
+        else {
+            std.text.push_char(mut result, c)
+            escaped = false
+        }
+    }
+    result
+}
+
+priv fn shell_name(path: str) -> str {
+    let cut = std.bytes.rfind_byte(path, 47)
+    if cut is .Some(i) { path[i+1..path.len()].clone() } else { path.clone() }
+}
+
+priv fn completion_args(runner: Vec<str>, shell: str, e: Editor) -> Vec<str> {
+    let word = completion_word(e)
+    if word.quoted { return [] }
+    let args = runner.clone()
+    let prefix = e.text[word.start..e.cursor]
+    match shell {
+        "fish" => {
+            args.push(FISH_COMPLETE.clone())
+            args.push("--")
+            args.push(e.text[0..e.cursor].clone())
+        },
+        "nu" => {
+            let hex = std.enc.hex_str(prefix)
+            let script = if word.command && !prefix.contains("/") { NU_COMMANDS } else { NU_PATHS }
+            args.push("let prefix = (0x[$hex] | decode utf-8)\n$script")
+        },
+        "bash" | "sh" | "dash" | "zsh" | "ksh" | "ash" => {
+            // zsh does not split unquoted PATH like POSIX sh unless sh emulation is active.
+            if shell == "zsh" { args.push("emulate sh\n$SH_COMPLETE") }
+            else { args.push(if shell == "bash" { BASH_COMPLETE.clone() } else { SH_COMPLETE.clone() }) }
+            args.push("pipepeek-complete")
+            args.push(unescape_word(prefix))
+            args.push(if word.command { "command" } else { "file" })
+        },
+        _ => return [],
+    }
+    args
+}
+
+priv fn escape_candidate(s: str, tilde: bool) -> str {
+    let result = ""
+    for c in s.chars() {
+        if c < 128 && !std.text.is_ascii_alnum(c.to_u8()) && c != 47 && c != 45 &&
+            c != 95 && c != 46 && c != 43 && c != 61 && !(c == 126 && tilde && result.is_empty()) {
+            result.push("\\")
+        }
+        std.text.push_char(mut result, c)
+    }
+    result
+}
+
+priv fn completion_matches(e: Editor, data: [u8], fuzzy: bool) -> Vec<str> {
+    let word = completion_word(e)
+    let prefix = unescape_word(e.text[word.start..e.cursor])
+    let matches: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for line in std.text.from_utf8_lossy(data).lines() {
+        let end = line.find("\t") ?? line.len()
+        let item = line[0..end]
+        if item.is_empty() || (!fuzzy && !item.starts_with(prefix)) || seen.contains(item) { continue }
+        let usable = for c in item.chars() {
+            if c < 32 || (c >= 127 && c < 160) { break false }
+        } else { true }
+        if !usable { continue }
+        seen.insert(item.clone())
+        matches.push(item.clone())
+    }
+    matches
+}
+
+priv fn insert_completion(mut e: Editor, choice: str, nu: bool) {
+    let word = completion_word(e)
+    let prefix = e.text[word.start..e.cursor]
+    let escaped = escape_candidate(choice, prefix.starts_with("~/"))
+    let inserted = if nu && escaped != choice {
+        let quoted = choice.replace("\\", "\\\\").replace("\"", "\\\"")
+        "\"$quoted\""
+    } else { escaped.clone() }
+    if !choice.ends_with("/") && word.end == e.text.len() { inserted.push(" ") }
+    e.text = "${e.text[0..word.start]}$inserted${e.text[word.end..e.text.len()]}"
+    e.cursor = word.start+inserted.len()
+}
+
+test "complete without discarding the rest of the pipeline" {
+    let e = editor("cat spa-old | wc")
+    e.cursor = 7
+    let matches = completion_matches(e, "space name\tfile\n", false)
+    insert_completion(mut e, matches[0], false)
+    assert e.text == "cat space\\ name | wc"
+    assert unescape_word("space\\ name") == "space name"
+    let command = editor("printf test | gr")
+    assert completion_word(command).command
+    let ambiguous = editor("cat p")
+    let choices = completion_matches(ambiguous, "part-a\npart-a\npart-b\n", false)
+    assert choices.len() == 2
+    insert_completion(mut ambiguous, choices[1], false)
+    assert ambiguous.text == "cat part-b "
+}
+
+test "quote Nushell path completions" {
+    let e = editor("open spa")
+    insert_completion(mut e, "space name", true)
+    assert e.text == "open \"space name\" "
+}

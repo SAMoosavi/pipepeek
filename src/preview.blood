@@ -1,0 +1,86 @@
+namespace pipepeek
+
+@derive(Copy)
+priv enum Trigger {
+    Manual,
+    Live,
+    Prefix,
+    Resume,
+}
+
+priv struct PendingRun {
+    priv text: str
+    priv due: u64
+    priv trigger: Trigger
+    priv pipe_at: Option<u64>
+}
+
+priv struct Preview {
+    priv text: str
+    priv trigger: Trigger
+    priv output: Buffer
+    priv launch_error: i32
+}
+
+priv fn draft_changed(mut pending: PendingRun, e: Editor, typed_bytes: u64, delay: u64, now: u64, nu: bool) {
+    if pending.pipe_at is .Some(at) {
+        if pipe_prefix(e.text, at, nu) != pending.text {
+            pending.pipe_at = .None
+            pending.due = std.u64.MAX
+        }
+    }
+    let at = e.cursor
+    let first = at - typed_bytes
+    while at > first {
+        at -= 1
+        if e.text.byte(at) != 124 { continue }
+        let prefix = pipe_prefix(e.text, at, nu)
+        if prefix.is_empty() { continue }
+        pending = PendingRun { text: prefix, due: now + 180, trigger: .Prefix, pipe_at: .Some(at) }
+        return
+    }
+    if delay != std.u64.MAX && pending.pipe_at.is_none() {
+        pending = PendingRun { text: e.text.clone(), due: now + delay, trigger: .Live, pipe_at: .None }
+    }
+}
+
+priv fn preview_label(result: Preview, draft: str, input: Buffer, job: Job, frozen: bool, live: bool) -> str {
+    let label = if result.text.is_empty() {
+        if frozen { "Input frozen" }
+        else if input.full { "Input capped" }
+        else if !input.done { "Waiting for input" }
+        else if input.data.is_empty() { "No input" }
+        else { "Input" }
+    } else {
+        let origin = match result.trigger {
+            .Prefix => if draft.starts_with(result.text) { "Prefix preview" } else { "Previous prefix" },
+            .Live if draft == result.text => "Live preview",
+            .Resume if draft == result.text => "Resumed preview",
+            _ => if draft != result.text { "Previous result" } else { "Preview" },
+        }
+        let outcome = if result.launch_error != 0 { "Launch failed (${result.launch_error})" }
+            else if result.output.full { "Output capped" }
+            else if job.pid > 0 { "Running" }
+            else if job.status < 0 { "Stopped" }
+            else if job.status > 0 { "Exit ${job.status}" }
+            else if result.output.data.is_empty() { "No output" }
+            else { "Exit 0" }
+        "$outcome | $origin: ${result.text}"
+    }
+    if live { label.push(" | LIVE") }
+    if !result.text.is_empty() {
+        if frozen { label.push(" | Input frozen") }
+        else if input.full { label.push(" | Input capped") }
+        label.push(" | stdout + stderr")
+    }
+    label
+}
+
+test "an edit before a queued pipe invalidates the prefix" {
+    let pending = PendingRun { text: "cat lo ", due: 180, trigger: .Prefix, pipe_at: .Some(7) }
+    let e = editor("cat lo |")
+    e.cursor = 6
+    insert_completion(mut e, "log.txt", false)
+    draft_changed(mut pending, e, 0, std.u64.MAX, 100, false)
+    assert pending.pipe_at.is_none() && pending.due == std.u64.MAX
+}

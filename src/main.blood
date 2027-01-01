@@ -1,0 +1,357 @@
+namespace pipepeek
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Tty.Live, std.sys.Signals.Live, std.os.Libc, std.sys.ProcSys } {
+        let opt = parse(std.os.args()) catch {
+            NotFound {} => {
+                std.sys.Stdio.eprintln("pipepeek: invalid options; see --help")
+                return 2
+            },
+        }
+        if ! opt.info.is_empty() {
+            std.sys.Stdio.write_out(opt.info) ?? ()
+            return 0
+        }
+        let upstream = opt.upstream.clone() ?? if !opt.empty && (opt.file.is_empty() || opt.file == "-") && !std.sys.Stdio.is_tty(0) {
+            std.os.env("PIPEPEEK_FISH_SOURCE") ?? shell_upstream(
+                std.os.env("PIPEPEEK_HOST_LINE") ?? std.os.env("PIPEPEEK_BASH_LINE") ?? "",
+                shell_name(std.os.env("PIPEPEEK_HOST_SHELL") ?? "") == "nu",
+            )
+        } else { "" }
+        let upstream = upstream.trim()
+        let result = run(opt, !upstream.is_empty()) catch {
+            std.os.Errno { code } => {
+                std.sys.Stdio.eprintln("pipepeek: I/O failed (errno $code); check input and /dev/tty")
+                return 1
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("pipepeek: terminal or stream unavailable")
+                return 1
+            },
+        }
+        if result.saved is .Some(path) { std.sys.Stdio.eprintln("Saved $path") }
+        let text = if upstream.is_empty() { result.text.clone() }
+            else if result.text.trim().is_empty() { upstream.clone() }
+            else { "$upstream | ${result.text}" }
+        if ! text.is_empty() {
+            std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => return 1 }
+        }
+        0
+    }
+}
+
+priv struct Finish {
+    priv text: str
+    priv saved: Option<str>
+}
+
+priv fn run(opt: Options, full_pipeline: bool) -> Finish needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Tty, std.sys.Signals, std.os.Libc, std.sys.ProcSys } fails { std.os.Errno, std.sys.IoError } {
+    let source = if opt.file.is_empty() || opt.file == "-" { 0 } else {
+        std.os.Libc.open(opt.file, std.os.O_CLOEXEC, 0)?
+    }
+    defer { if source > 0 { close_fd(source) } }
+    let debug = if opt.debug { create("pipepeek.debug", 384)? } else { -1 }
+    defer close_fd(debug)
+    let env: Vec<str> = []
+    for pair in std.os.environ_bytes() {
+        if (try pair.to_str()) is .Ok(s) {
+            if ! s.starts_with("PIPEPEEK_FISH_SOURCE=") && ! s.starts_with("PIPEPEEK_BASH_LINE=")
+                && ! s.starts_with("PIPEPEEK_HOST_LINE=") && ! s.starts_with("PIPEPEEK_HOST_SHELL=") {
+                env.push(move s)
+            }
+        }
+    }
+    let _ = std.sys.ProcSys.signal(std.sys.SIGPIPE, std.sys.SIG_IGN)
+    let signals = std.sys.Signals.open([.Int, .Hup, .Term])?
+    defer { signals.close() ?? () }
+    let raw = std.os.Libc.open("/dev/tty", std.os.O_CLOEXEC | std.os.O_RDWR, 0)?
+    let tty = std.os.from_raw(raw)
+    defer { std.os.close(move tty) ?? () }
+    let saved = std.sys.Tty.raw_mode(tty)?
+    defer { std.sys.Tty.restore(tty, saved) ?? () }
+    defer { std.os.write_all(tty, "\x1b[0m\x1b[?25h\x1b[?7h\x1b[?2004l\x1b[?1049l") ?? () }
+    std.os.write_all(tty, "\x1b[?1049h\x1b[?2004h\x1b[?7l")?
+    let input = buffer()
+    input.done = opt.empty || std.sys.Stdio.is_tty(source)
+    let result = Preview { text: "", trigger: .Manual, output: buffer(), launch_error: 0 }
+    let job = idle()
+    defer reap(mut job, true)
+    let completion = idle()
+    defer reap(mut completion, true)
+    let candidates = buffer()
+    let completion_due: u64 = 0
+    let choices: Vec<str> = []
+    let selected: u64 = 0
+    let escape_at = std.u64.MAX
+    let shell = shell_name(opt.runner[0])
+    let nu = shell == "nu"
+    let edit = editor(opt.initial)
+    let view = View { x: 0, offset: 0, cols: 80, rows: 24 }
+    let clock = std.time.Timer.start()
+    let live = opt.delay != std.u64.MAX
+    let next_run = PendingRun {
+        text: edit.text.clone(),
+        due: if edit.text.is_empty() { std.u64.MAX } else { opt.delay },
+        trigger: .Live,
+        pipe_at: .None,
+    }
+    let exit_hint = if full_pipeline { "Full pipeline" } else { "Filter only" }
+    let message = ""
+    let frozen = false
+    let dirty = true
+    let redraw: u64 = 0
+    let pending = std.bytes.Bytes.new()
+    let scratch: Vec<u8> = Vec.filled(65536, 0)
+    loop {
+        let now = clock.elapsed_ms()
+        if resize(mut view, tty) {
+            if !can_choose(view) && !choices.is_empty() {
+                choices.clear()
+                next_run.due = std.u64.MAX
+                next_run.pipe_at = .None
+                message = "Widen terminal for suggestions"
+            }
+            dirty = true
+        }
+        if now >= escape_at {
+            escape_at = std.u64.MAX
+            pending.consume(1)
+            choices.clear()
+            reap(mut completion, true)
+            if next_run.pipe_at.is_some() {
+                next_run.pipe_at = .None
+                next_run.due = std.u64.MAX
+            }
+            message = ""
+            dirty = true
+        }
+        if completion.pid > 0 {
+            if now >= completion_due || candidates.full {
+                reap(mut completion, true)
+                message = "Completion stopped  "
+                dirty = true
+            } else if candidates.done {
+                reap(mut completion, false)
+                if completion.pid == 0 {
+                    if completion.status == 0 || completion.status == 1 {
+                        choices = completion_matches(
+                            edit,
+                            candidates.data.view_of(),
+                            shell == "fish",
+                        )
+                        selected = 0
+                        message = ""
+                        if choices.len() == 1 {
+                            insert_completion(mut edit, choices[0], nu)
+                            draft_changed(mut next_run, edit, 0, opt.delay, now, nu)
+                            choices.clear()
+                        } else if choices.is_empty() { message = "No completions  " }
+                        else if !can_choose(view) {
+                            choices.clear()
+                            next_run.due = std.u64.MAX
+                            next_run.pipe_at = .None
+                            message = "Widen terminal for suggestions"
+                        }
+                    } else { message = "Completion failed  " }
+                    dirty = true
+                }
+            }
+        }
+        if now >= next_run.due && completion.pid == 0 && choices.is_empty() {
+            next_run.due = std.u64.MAX
+            next_run.pipe_at = .None
+            reap(mut job, true)
+            job = idle()
+            message = ""
+            result = Preview {
+                text: next_run.text.clone(), trigger: next_run.trigger, output: buffer(), launch_error: 0,
+            }
+            view.x = 0
+            view.offset = 0
+            if ! result.text.is_empty() {
+                if debug >= 0 {
+                    let _ = std.os.Libc.write(
+                        debug,
+                        "run: ${input.data.len()} bytes, frozen=$frozen\n",
+                    )?
+                }
+                let argv = opt.runner.clone()
+                argv.push(result.text.clone())
+                job = launch(argv, env) catch {
+                    std.os.Errno { code } => {
+                        result.launch_error = code
+                        idle()
+                    },
+                }
+            }
+            dirty = true
+            redraw = 0
+        }
+        feed(mut job, input, frozen)?
+        if result.output.done && job.pid > 0 {
+            reap(mut job, result.output.full)
+            if job.pid == 0 {
+                dirty = true
+                redraw = 0
+            }
+        }
+        if dirty && now >= redraw {
+            let state = preview_label(result, edit.text, input, job, frozen, live)
+            let data = if result.text.is_empty() { input.data.view_of() } else { result.output.data.view_of() }
+            std.os.write_all(tty, draw(view, edit, data, state, message, exit_hint, opt.color, choices, selected))?
+            dirty = false
+            redraw = now + 16
+        }
+        let fds = std.os.poll_batch(raw, 1)
+        if ! input.done && ! frozen { fds.items[1].fd = source } else { fds.items[1].fd = -1 }
+        fds.items[1].events = 1
+        fds.items[2].fd = if result.output.done { -1 } else { job.output }
+        fds.items[2].events = 1
+        fds.items[3].fd = if job.sent < input.data.len() { job.input } else { -1 }
+        fds.items[3].events = 4
+        fds.items[4].fd = -1
+        if std.sys.Signals.poll_fd(signals) is .Some(fd) { fds.items[4].fd = fd.raw_fd() }
+        fds.items[4].events = 1
+        fds.items[5].fd = if candidates.done { -1 } else { completion.output }
+        fds.items[5].events = 1
+        let wait: u64 = if dirty || (result.output.done && job.pid > 0) { 16 } else { 200 }
+        let deadline = if completion.pid > 0 { completion_due } else if choices.is_empty() { next_run.due } else { std.u64.MAX }
+        let next = std.num.min(escape_at, deadline)
+        let timeout = std.num.min(wait, std.num.max(now, next) - now).to_i32()
+        let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(6), timeout) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail std.os.Errno { code }
+            },
+        }
+        if fds.items[4].revents != 0 { return Finish { text: edit.text.clone(), saved: .None } }
+        if fds.items[1].revents != 0 {
+            if input.data.is_empty() { redraw = 0 }
+            capture(mut input, source, mut scratch, opt.limit)?
+            dirty = dirty || result.text.is_empty() || input.done
+            if input.done { redraw = 0 }
+        }
+        if fds.items[2].revents != 0 {
+            if result.output.data.is_empty() { redraw = 0 }
+            capture(mut result.output, job.output, mut scratch, opt.limit)?
+            dirty = true
+            if result.output.done { redraw = 0 }
+        }
+        if fds.items[5].revents != 0 {
+            capture(mut candidates, completion.output, mut scratch, 32768)?
+        }
+        if fds.items[0].revents == 0 { continue }
+        let n = std.os.Libc.read(raw, mut scratch)?
+        if n == 0 { return Finish { text: edit.text.clone(), saved: .None } }
+        escape_at = std.u64.MAX
+        pending.push_bytes(scratch.view_of()[0..n.to_u64()])
+        let used: u64 = 0
+        while used < pending.len() {
+            let size = key_size(pending.view_of()[used..pending.len()])
+            if size == 0 {
+                if pending.len() - used == 1 && pending.byte(used) == 27 { escape_at = clock.elapsed_ms() + 30 }
+                break
+            }
+            let typed = pending.byte(used) != 27
+            let key = decode(pending.view_of()[used..used + size])
+            used += size
+            let scrolling = match key {
+                "\x1b[A" | "\x1b[B" | "\x1b[5~" | "\x1b[6~" |
+                "\x1b[1;5D" | "\x1b[1;3D" | "\x1b[1;5C" | "\x1b[1;3C" |
+                "\x1b[1;5H" | "\x1b[1;3H" => true,
+                _ => false,
+            }
+            if key != "\t" && !scrolling && completion.pid > 0 {
+                reap(mut completion, true)
+                message = ""
+            }
+            if ! choices.is_empty() {
+                if key == "\t" || key == "\x1b[Z" {
+                    let step = if key == "\t" { 1 } else { choices.len() - 1 }
+                    selected = (selected + step) % choices.len()
+                    continue
+                }
+                if key == "\r" || key == "\n" {
+                    insert_completion(mut edit, choices[selected], nu)
+                    draft_changed(mut next_run, edit, 0, opt.delay, clock.elapsed_ms(), nu)
+                    choices.clear()
+                    continue
+                }
+                if !scrolling { choices.clear() }
+            }
+            match key {
+                "\x03" | "\x04" | "\x0f" => return Finish { text: edit.text.clone(), saved: .None },
+                "\x18" => {
+                    if opt.output == "-" { return Finish { text: edit.text.clone(), saved: .None } }
+                    let path = save(opt, edit.text) catch {
+                        std.os.Errno { code } => {
+                            next_run.due = std.u64.MAX
+                            next_run.pipe_at = .None
+                            message = "Save failed (errno $code) | ^O print"
+                            continue
+                        },
+                    }
+                    return Finish { text: edit.text.clone(), saved: .Some(path) }
+                },
+                "\r" | "\n" => {
+                    record(mut edit)
+                    next_run = PendingRun { text: edit.text.clone(), due: 0, trigger: .Manual, pipe_at: .None }
+                },
+                "\t" => {
+                    if completion.pid > 0 { continue }
+                    let args = completion_args(opt.runner, shell, edit)
+                    if args.is_empty() {
+                        message = "No completion for this shell or word  "
+                        continue
+                    }
+                    completion = launch(args, env) catch {
+                        std.os.Errno { .. } => {
+                            message = "Cannot start completion  "
+                            continue
+                        },
+                    }
+                    close_fd(completion.input)
+                    completion.input = -1
+                    candidates = buffer()
+                    completion_due = clock.elapsed_ms() + 1000
+                    if live && next_run.due != 0 && next_run.pipe_at.is_none() { next_run.due = std.u64.MAX }
+                    message = "Completing…  "
+                },
+                "\x13" => frozen = true,
+                "\x11" => {
+                    if frozen && next_run.due == std.u64.MAX {
+                        let trigger = match result.trigger { .Prefix => Trigger.Prefix, _ => Trigger.Resume }
+                        next_run = PendingRun { text: result.text.clone(), due: 0, trigger, pipe_at: .None }
+                    }
+                    frozen = false
+                },
+                "\x1b[A" | "\x1b[B" | "\x1b[5~" | "\x1b[6~" => {
+                    let data = if result.text.is_empty() { input.data.view_of() } else { result.output.data.view_of() }
+                    let area = layout(view, !choices.is_empty())
+                    if area.end > area.first {
+                        let step = if key.len() == 3 { 1 } else { area.end - area.first }
+                        scroll(mut view, data, key == "\x1b[B" || key == "\x1b[6~", step)
+                    }
+                },
+                "\x1b[1;5D" | "\x1b[1;3D" => view.x = std.num.max(8, view.x) - 8,
+                "\x1b[1;5C" | "\x1b[1;3C" => view.x += 8,
+                "\x1b[1;5H" | "\x1b[1;3H" => {
+                    view.x = 0
+                    view.offset = 0
+                },
+                _ => {
+                    let before = edit.text.clone()
+                    edit_key(mut edit, key)
+                    if before != edit.text {
+                        message = ""
+                        let inserted = if typed && key.contains("|") { key.len() } else { 0 }
+                        draft_changed(mut next_run, edit, inserted, opt.delay, clock.elapsed_ms(), nu)
+                    }
+                },
+            }
+        }
+        pending.consume(used)
+        dirty = true
+        redraw = 0
+    }
+}

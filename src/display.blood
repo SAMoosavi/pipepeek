@@ -1,0 +1,212 @@
+namespace pipepeek
+
+@derive(Copy)
+priv struct View {
+    priv x: u64
+    priv offset: u64
+    priv cols: u64
+    priv rows: u64
+}
+
+priv fn resize(mut v: View, tty: std.os.Fd) -> bool needs { std.sys.Tty } {
+    let size = std.sys.Tty.winsize(tty) ?? std.sys.Winsize { rows: 24, cols: 80, x_pixels: 0, y_pixels: 0 }
+    let w = std.num.max(1, size.cols.to_u64())
+    let h = std.num.max(1, size.rows.to_u64())
+    let changed = v.cols != w || v.rows != h
+    v.cols = w
+    v.rows = h
+    changed
+}
+
+// Keep a byte offset so capturing a stream requires no line index.
+priv fn scroll(mut v: View, data: [u8], down: bool, count: u64) {
+    for _i in 0..count {
+        if down {
+            let end = std.bytes.find_byte(data, v.offset, data.len(), 10)
+            if end+1 >= data.len() { break }
+            v.offset = end+1
+        } else {
+            if v.offset == 0 { break }
+            v.offset = if std.bytes.rfind_byte(data[0..v.offset-1], 10) is .Some(i) { i+1 } else { 0 }
+        }
+    }
+}
+
+priv fn clip(mut frame: str, text: str, left: u64, width: u64) {
+    let pos: u64 = 0
+    let end = left + width
+    for c in text.chars() {
+        if pos >= end { break }
+        if c == 9 {
+            let next = pos + 8 - pos%8
+            while pos < next && pos < end {
+                if pos >= left { frame.push(" ") }
+                pos += 1
+            }
+        } else {
+            let control = c < 32 || (c >= 127 && c < 160)
+            let next = pos + if control { 1 } else { std.text.char_width(c) }
+            if next > end { break }
+            if pos >= left {
+                if control { frame.push("�") } else { std.text.push_char(mut frame, c) }
+            } else if next > left { frame.push(" ") }
+            pos = next
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Layout {
+    priv menu: u64
+    priv status: u64
+    priv first: u64
+    priv end: u64
+    priv footer: u64
+}
+
+priv fn can_choose(v: View) -> bool {
+    v.rows >= 2 && v.cols >= 4
+}
+
+priv fn layout(v: View, choosing: bool) -> Layout {
+    let menu = if !choosing || !can_choose(v) { 0 } else if v.rows >= 7 { 3 } else { 2 }
+    let status = if menu == 0 { 2 } else if v.rows >= 5 { menu+2 } else { 3 }
+    let footer = if v.rows >= 8 && v.cols >= 24 { v.rows } else { 0 }
+    Layout {
+        menu, footer,
+        status: if status <= v.rows { status } else { 0 },
+        first: status+1,
+        end: if footer > 0 { footer } else { v.rows+1 },
+    }
+}
+
+priv fn divider(mut s: str, row: u64, cols: u64) {
+    s.push("\x1b[${row};1H")
+    for _i in 0..cols { s.push("─") }
+}
+
+priv fn choice_label(value: str, dir: str) -> view str from { value } {
+    if value.starts_with(dir) && value.len() > dir.len() { value[dir.len()..value.len()] } else { value }
+}
+
+priv fn draw_choices(mut s: str, cols: u64, e: Editor, choices: Vec<str>, selected: u64, color: bool) {
+    let word = completion_word(e)
+    let prefix = e.text[word.start..e.cursor]
+    let dir = if std.bytes.rfind_byte(prefix, 47) is .Some(i) { prefix[0..i+1].clone() } else { "" }
+    let counter = if cols >= 40 { "${selected+1}/${choices.len()}" } else { "" }
+    let width_limit = if counter.is_empty() { cols } else { cols-counter.len()-2 }
+    let start = selected
+    let used = std.text.str_width(choice_label(choices[selected], dir))+2
+    while start > 0 {
+        let width = std.text.str_width(choice_label(choices[start-1], dir))+2
+        if used+width > width_limit { break }
+        used += width
+        start -= 1
+    }
+    let col: u64 = 0
+    for i in start..choices.len() {
+        if col >= width_limit { break }
+        let label = choice_label(choices[i], dir)
+        let width = std.text.str_width(label)
+        if i == selected {
+            if color { s.push("\x1b[1;7m") }
+            if width_limit-col > 2 {
+                s.push("[")
+                let room = width_limit-col-2
+                if width > room && room > 1 {
+                    s.push("<")
+                    clip(mut s, label, width-room+1, room-1)
+                } else { clip(mut s, label, 0, room) }
+                s.push("]")
+            } else { clip(mut s, label, 0, width_limit-col) }
+            if color { s.push("\x1b[0m") }
+            col += width+2
+        } else {
+            clip(mut s, label, 0, width_limit-col)
+            col += width
+        }
+        if col+2 <= width_limit { s.push("  ") }
+        col += 2
+    }
+    if !counter.is_empty() {
+        for _i in std.num.min(col, width_limit)..(cols-counter.len()) { s.push(" ") }
+        s.push(counter)
+    }
+}
+
+priv fn draw(v: View, e: Editor, data: [u8], state: str, notice: str, exit_hint: str, color: bool, choices: Vec<str>, selected: u64) -> str {
+    let s = "\x1b[?25l\x1b[H\x1b[J"
+    let col: u64 = 0
+    if v.cols >= 4 {
+        if color { s.push("\x1b[1;36m") }
+        s.push("| ")
+        if color { s.push("\x1b[0m") }
+        col = 2
+    }
+    let prompt = col
+    let room = v.cols-prompt
+    let start = e.cursor
+    while start > 0 {
+        let prev = e.text.floor_char_boundary(start-1)
+        let cells = std.text.str_width(e.text[prev..start])
+        let edge: u64 = if prev > 0 && room >= 2 { 1 } else { 0 }
+        if col+cells+edge >= v.cols { break }
+        col += cells
+        start = prev
+    }
+    let edge: u64 = if start > 0 && room >= 2 { 1 } else { 0 }
+    if edge > 0 { s.push("<") }
+    clip(mut s, e.text[start..e.text.len()], 0, room-edge)
+    col = std.num.min(v.cols-1, col+edge)
+    let at = v.offset
+    let area = layout(v, !choices.is_empty())
+    if area.menu > 0 {
+        if area.menu == 3 { divider(mut s, 2, v.cols) }
+        s.push("\x1b[${area.menu};1H")
+        draw_choices(mut s, v.cols, e, choices, selected, color)
+        if area.status == area.menu+2 { divider(mut s, area.menu+1, v.cols) }
+    }
+    if area.status > 0 {
+        s.push("\x1b[${area.status};1H")
+        if color { s.push("\x1b[1m") }
+        if area.footer == 0 && area.menu > 0 {
+            clip(mut s, "Enter insert | $state", 0, v.cols)
+        } else {
+            clip(mut s, if area.footer == 0 && !notice.is_empty() { notice } else { state }, 0, v.cols)
+        }
+        if color { s.push("\x1b[0m") }
+    }
+    for row in area.first..std.num.max(area.first, area.end) {
+        if at >= data.len() { break }
+        let end = std.bytes.find_byte(data, at, data.len(), 10)
+        let bound = std.num.min(end, at + (v.cols+v.x)*8)
+        s.push("\x1b[${row};1H")
+        clip(mut s, std.text.from_utf8_lossy(data[at..bound]), v.x, v.cols)
+        at = end+1
+    }
+    if area.footer > 0 {
+        s.push("\x1b[${area.footer};1H")
+        let hint = if area.menu > 0 { "Tab next | Shift-Tab previous | Enter insert | Esc dismiss" }
+            else if !notice.is_empty() { notice.clone() }
+            else if v.cols >= 75 { "Enter run | Tab complete | ^O Print & quit | ^X Save filter | $exit_hint" }
+            else if v.cols >= 54 { "Enter run | Tab complete | ^O print | $exit_hint" }
+            else { "Enter run | Tab complete | ^O print" }
+        clip(mut s, hint, 0, v.cols)
+    }
+    s.push("\x1b[1;${col+1}H\x1b[?25h")
+    s
+}
+
+test "clip wide text and neutralize escape codes" {
+    let s = ""
+    clip(mut s, "吃饭\x1b[2J", 0, 5)
+    assert s == "吃饭�"
+}
+
+test "suggestions retain their selected item in a narrow terminal" {
+    let e = editor("cat /tmp/p")
+    let choices: Vec<str> = ["/tmp/part-one", "/tmp/part-two"]
+    let s = ""
+    draw_choices(mut s, 8, e, choices, 1, false)
+    assert s == "[<t-two]"
+}
